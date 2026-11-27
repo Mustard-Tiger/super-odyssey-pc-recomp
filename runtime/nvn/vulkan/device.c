@@ -95,6 +95,11 @@ static void create_instance(void) {
         vkEnumerateInstanceExtensionProperties(NULL, &ne, ie);
         if (has_ext(ie, ne, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME) && n_ext < SDL_arraysize(ext) - 1)
             ext[n_ext++] = VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME, g_vk.colorspace_ext = true;
+#ifdef _WIN32
+        // (real exclusive full screen, create_swapchain: VK_EXT_full_screen_exclusive needs it)
+        if (has_ext(ie, ne, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) && n_ext < SDL_arraysize(ext) - 1)
+            ext[n_ext++] = VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME, g_vk.surface_caps2 = true;
+#endif
         free(ie);
     }
     const char *layers[] = {"VK_LAYER_KHRONOS_validation"};
@@ -353,6 +358,18 @@ static void create_device(void) {
     if (g_vk.custom_border) ext[n_ext++] = VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME;
     g_vk.divisor = has_ext(ep, ne, VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
     if (g_vk.divisor) ext[n_ext++] = VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME;
+#ifdef _WIN32
+    // Exclusive full screen (Display tab: Window mode): SDL only sets the monitor's mode, and when that is the desktop's
+    // own (a 280 Hz monitor at 280 Hz) nothing changes and the window is a borderless one to Windows. With this the
+    // swapchain asks the driver for exclusive full screen itself (create_swapchain). ODYSSEY_VK_FSE=0: off (as before).
+    {
+        const char *fse_env = getenv("ODYSSEY_VK_FSE");
+        g_vk.fse = (!fse_env || !*fse_env || atoi(fse_env)) && g_vk.surface_caps2 &&
+                   has_ext(ep, ne, VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
+        if (g_vk.fse) ext[n_ext++] = VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME;
+        LOG("[vk] exclusive full screen extension: %s\n", g_vk.fse ? "on" : fse_env && *fse_env && !atoi(fse_env) ? "off (ODYSSEY_VK_FSE=0)" : "not offered");
+    }
+#endif
     g_vk.host_import = has_ext(ep, ne, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);  // guest heap as a GPU buffer (exec.c)
     if (g_vk.host_import) ext[n_ext++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
     VkPhysicalDeviceMapMemoryPlacedFeaturesEXT placed = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT};
@@ -903,6 +920,58 @@ static VkPresentModeKHR present_mode(void) {
 static bool g_hdr10_offered;
 int vk_hdr_state(void) { return g_vk.sc_hdr ? 2 : g_hdr10_offered ? 1 : 0; }
 
+#ifdef _WIN32
+// Real exclusive full screen (VK_EXT_full_screen_exclusive, application controlled): wanted while the window is in the
+// Window mode Exclusive (SDL full screen with a display mode of its own). Not with FSR frame generation (AMD's own
+// swapchain). The swapchain is made with it and takes the display (vkAcquireFullScreenExclusiveModeEXT); losing it
+// (alt+tab) shows as VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT, and the swapchain is made again.
+static bool fse_wanted(void) {
+    if (!g_vk.fse || !window || g_settings.window_mode != EXCLUSIVE_FULLSCREEN) return false;
+    if (!(SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) || !SDL_GetWindowFullscreenMode(window)) return false;
+    return !vk_fg_wanted();
+}
+static HMONITOR fse_monitor(void) {
+    HWND hwnd = (HWND)SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
+    return hwnd ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : NULL;
+}
+// (whether the driver can do it on this surface: VkSurfaceCapabilitiesFullScreenExclusiveEXT)
+static bool fse_supported(VkSurfaceFullScreenExclusiveInfoEXT *fi) {
+    static PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR get;
+    if (!get) get = (PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR)vkGetInstanceProcAddr(g_vk.inst, "vkGetPhysicalDeviceSurfaceCapabilities2KHR");
+    if (!get) return false;
+    VkSurfaceCapabilitiesFullScreenExclusiveEXT fc = {.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_FULL_SCREEN_EXCLUSIVE_EXT};
+    VkSurfaceCapabilities2KHR c = {.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR, .pNext = &fc};
+    VkPhysicalDeviceSurfaceInfo2KHR si = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR, .pNext = fi, .surface = g_vk.surface};
+    return get(g_vk.phys, &si, &c) == VK_SUCCESS && fc.fullScreenExclusiveSupported;
+}
+static void fse_acquire(void) {
+    static PFN_vkAcquireFullScreenExclusiveModeEXT acq;
+    if (!acq) acq = (PFN_vkAcquireFullScreenExclusiveModeEXT)vkGetDeviceProcAddr(g_vk.dev, "vkAcquireFullScreenExclusiveModeEXT");
+    VkResult r = acq ? acq(g_vk.dev, g_vk.swapchain) : VK_ERROR_EXTENSION_NOT_PRESENT;
+    static VkResult logged = (VkResult)1;
+    if (r != logged) {
+        logged = r;
+        if (r == VK_SUCCESS) LOG("[vk] exclusive full screen: on (the driver has the display)\n");
+        else LOG("[vk] exclusive full screen: the driver refused it (%d); shown as a full-screen window until it allows it\n", r);
+    }
+}
+#endif
+
+// Exclusive full screen lost (alt+tab, another program took the display): the swapchain is made again and takes it
+// back. Lost 3 times within 2 s (a driver that keeps taking it away): off for this session, a full-screen window.
+static void fse_lost(void) {
+#ifdef _WIN32
+    static uint64_t first;
+    static int n;
+    uint64_t now = plat_now_ns();
+    if (!n || now - first > 2000000000ull) first = now, n = 0;
+    if (++n >= 3) {
+        g_vk.fse = false;
+        LOG("[vk] exclusive full screen: lost again and again; off for this session (ODYSSEY_VK_FSE=0 turns it off always)\n");
+    } else LOG("[vk] exclusive full screen: lost (another window took the display); taking it back\n");
+#endif
+}
+
 static void create_swapchain(void) {
     VkSurfaceCapabilitiesKHR caps;
     // (failing: the window's surface gone for a moment - exclusive full screen while the display sleeps or another
@@ -967,6 +1036,19 @@ static void create_swapchain(void) {
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE, .preTransform = caps.currentTransform,
         .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = present_mode(), .clipped = VK_TRUE,
         .oldSwapchain = old};
+    bool fse = false;
+#ifdef _WIN32
+    VkSurfaceFullScreenExclusiveWin32InfoEXT fse_mon = {.sType = VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_WIN32_INFO_EXT};
+    VkSurfaceFullScreenExclusiveInfoEXT fse_info = {.sType = VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT, .pNext = &fse_mon,
+                                                    .fullScreenExclusive = VK_FULL_SCREEN_EXCLUSIVE_APPLICATION_CONTROLLED_EXT};
+    if (fse_wanted() && (fse_mon.hmonitor = fse_monitor())) {
+        fse = fse_supported(&fse_info);
+        if (fse) ci.pNext = &fse_info;
+        static int said = -1;
+        if (!fse && said != 0) LOG("[vk] exclusive full screen: not offered for this window by the driver\n");
+        said = fse;
+    }
+#endif
     for (uint32_t i = 0; i < g_vk.sc_count; i++) vkDestroyImageView(g_vk.dev, g_vk.sc_views[i], NULL);
     g_vk.sc_count = 0;
     bool fg_made = false;
@@ -995,6 +1077,10 @@ static void create_swapchain(void) {
     g_vk.sc_format = sf.format;
     g_vk.sc_extent = ext;
     g_vk.sc_count = 8;
+    g_vk.sc_fse = fse && !fg_made;
+#ifdef _WIN32
+    if (g_vk.sc_fse) fse_acquire();
+#endif
 #ifdef _WIN32
     if (fg_made) {
         uint32_t n = 0;  // (the count first: its get-images fills as many as asked, not as it has)
@@ -1092,7 +1178,11 @@ bool vk_frame_begin(const float clear[4]) {
     int w, h;
     SDL_GetWindowSizeInPixels(window, &w, &h);
     if (!w || !h) { present_unlock(); return false; }  // minimised
-    if (!g_vk.swapchain || (uint32_t)w != g_vk.sc_extent.width || (uint32_t)h != g_vk.sc_extent.height || g_need_recreate) {
+    bool fse_change = false;
+#ifdef _WIN32
+    fse_change = g_vk.swapchain && fse_wanted() != g_vk.sc_fse;  // (Window mode changed without a resize, or turned off)
+#endif
+    if (!g_vk.swapchain || (uint32_t)w != g_vk.sc_extent.width || (uint32_t)h != g_vk.sc_extent.height || g_need_recreate || fse_change) {
         g_need_recreate = false;
         recreate_swapchain();
     }
@@ -1107,7 +1197,8 @@ bool vk_frame_begin(const float clear[4]) {
     uint64_t pw1 = plat_now_ns();
     VkResult r = sc_acquire(acquire_sem[slot], &cur_frame.image);
     g_pw_wait_ns = pw1 - pw0, g_pw_acquire_ns = plat_now_ns() - pw1;
-    if (r == VK_ERROR_OUT_OF_DATE_KHR) {
+    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) {
+        if (r == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) fse_lost();
         recreate_swapchain();
         r = sc_acquire(acquire_sem[slot], &cur_frame.image);
     }
@@ -1257,7 +1348,8 @@ void vk_frame_end(const char *shot_path) {
     vk_queue_unlock();
     vk_pacing_presented(pidv, sent && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR));
     g_pw_present_ns = plat_now_ns() - pp0;
-    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) recreate_swapchain();
+    if (r == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) fse_lost();
+    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR || r == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) recreate_swapchain();
     cur_frame.ok = false;
     if (shot_path) {
         vk_wait_seq(seq);
@@ -1592,7 +1684,8 @@ static bool present_fast(TexBackend *w) {
         vkWaitForFences(g_vk.dev, 1, &fast_fence[k], VK_TRUE, UINT64_MAX);
         vk_pacing_gpu_done(pidv, plat_now_ns());
     }
-    if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR) g_need_recreate = true;
+    if (pr == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) fse_lost();
+    if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR || pr == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) g_need_recreate = true;
     if (sbuf) {
         vkWaitForFences(g_vk.dev, 1, &fast_fence[k], VK_TRUE, UINT64_MAX);
         uint8_t *px = sinfo.pMappedData;

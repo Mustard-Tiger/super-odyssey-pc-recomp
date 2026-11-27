@@ -659,6 +659,7 @@ void menu_apply_window_requests(void *win) {
                   SDL_SetWindowFullscreenMode(w, exclusive) && SDL_SetWindowFullscreen(w, true);
         if (!applied && mode == EXCLUSIVE_FULLSCREEN) {
             SDL_LogWarn(SDL_LOG_CATEGORY_VIDEO, "Exclusive fullscreen unavailable: %s. Using borderless.", SDL_GetError());
+            LOG("[display] exclusive full screen unavailable (%s): borderless\n", SDL_GetError());
             applied = SDL_SetWindowFullscreenMode(w, NULL) && SDL_SetWindowFullscreen(w, true);
             if (applied) {
                 g_last_fullscreen.store(BORDERLESS);
@@ -668,6 +669,21 @@ void menu_apply_window_requests(void *win) {
         }
     }
     if (!applied) SDL_LogWarn(SDL_LOG_CATEGORY_VIDEO, "Could not apply display settings: %s", SDL_GetError());
+    {   // (the log: what the window became - the Window mode alone doesn't say whether the monitor's mode changed)
+        static const char *const names[WINDOW_MODE_COUNT] = {"windowed", "borderless", "exclusive"};
+        int got = g_settings.window_mode >= 0 && g_settings.window_mode < WINDOW_MODE_COUNT ? g_settings.window_mode : 0;
+        const SDL_DisplayMode *fm = SDL_GetWindowFullscreenMode(w);
+        int ww = 0, wh = 0;
+        SDL_GetWindowSizeInPixels(w, &ww, &wh);
+        if (fm)
+            LOG("[display] window mode %s%s: %dx%d at %.2f Hz (desktop %dx%d at %.2f Hz%s)\n", names[got], applied ? "" : " (not applied)",
+                fm->w, fm->h, fm->refresh_rate, desktop ? desktop->w : 0, desktop ? desktop->h : 0, desktop ? desktop->refresh_rate : 0.f,
+                desktop && fm->w == desktop->w && fm->h == desktop->h && fabsf(fm->refresh_rate - desktop->refresh_rate) < 0.01f
+                    ? ": the same mode, no mode change" : "");
+        else
+            LOG("[display] window mode %s%s: %dx%d (desktop %dx%d at %.2f Hz)\n", names[got], applied ? "" : " (not applied)", ww, wh,
+                desktop ? desktop->w : 0, desktop ? desktop->h : 0, desktop ? desktop->refresh_rate : 0.f);
+    }
 }
 
 // ------------------------------------------------------------------ render thread
